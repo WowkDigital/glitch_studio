@@ -2,23 +2,29 @@ import { LABELS, DEFAULTS, PRESETS, FX_LIST, FX_MAP, PARAM_DEFS } from './config
 import { applyFx, mulberry32 } from './effects.js';
 import { renderChain, renderParams } from './ui.js';
 import { TransactionManager } from './history.js';
+import { animationFrameKey, renderAnimationFrame } from './animation.js';
 
 // Configuration
 const MAX_PREVIEW_RES = 800;
+const MAX_PREVIEW_CACHE_BYTES = 32 * 1024 * 1024;
 
 // State
 let accentColor = '#00fff9';
 let animating = false;
 let animFrame = null;
-let animFrameCount = 0;
-let lastRenderTime = 0;
+let animFrameCount = -1;
+let lastRenderTime = null;
 let originalImageData = null;
 let previewImageData = null;
+let previewFrame = null;
 let effectChain = [];
-let frameCache = new Map(); // frameIndex -> ImageData
+const frameCache = new Map();
+let frameCacheBytes = 0;
 let historyManager = null;
 let livePreviewsEnabled = true;
-let libraryPreviewWorker = null; // We'll do it sequentially in main thread for simplicity
+let libraryPreviewUpdate = null;
+let exporting = false;
+let exportProgressTimeout = null;
 
 const originalCanvas = document.getElementById('original-canvas');
 const mainCanvas = document.getElementById('main-canvas');
@@ -27,6 +33,7 @@ const ctx = mainCanvas.getContext('2d', { willReadFrequently: true });
 
 const chainListContainer = document.getElementById('chain-list');
 const paramsContainer = document.getElementById('params-container');
+const speedInput = document.getElementById('anim-speed');
 
 // Initialization
 export function init() {
@@ -183,6 +190,9 @@ function setupEventListeners() {
     stopAnimate();
     originalImageData = null;
     previewImageData = null;
+    previewFrame = null;
+    originalCanvas.width = 0;
+    mainCanvas.width = 0;
     clearFrameCache();
     document.getElementById('drop-ph').style.display = '';
     document.getElementById('cwrap').style.display = 'none';
@@ -209,8 +219,18 @@ function setupEventListeners() {
   });
 
   window.applyChain = () => applyChain();
-  window.toggleAnimate = () => { if (animating) stopAnimate(); else startAnimate(); };
-  window.updateSpeedDisplay = () => updateSpeedDisplay();
+  window.toggleAnimate = () => { if (animating) stopAnimate(); else if (!exporting) startAnimate(); };
+  window.updateSpeedDisplay = () => {
+    lastRenderTime = null;
+    updateSpeedDisplay();
+  };
+  document.querySelectorAll('input[name=anim-mode]').forEach(input => {
+    input.addEventListener('change', () => {
+      clearFrameCache();
+      lastRenderTime = null;
+      animFrameCount = -1;
+    });
+  });
   window.downloadStatic = () => downloadStatic();
   window.startAnimExport = () => startAnimExport();
   window.copyLink = () => {
@@ -358,7 +378,8 @@ function processLoadedImage(img, name) {
   const maxW = 3000, maxH = 3000;
   if (w > maxW) { h = h * maxW / w; w = maxW; } 
   if (h > maxH) { w = w * maxH / h; h = maxH; }
-  w = Math.round(w); h = Math.round(h);
+  w = Math.max(1, Math.round(w));
+  h = Math.max(1, Math.round(h));
 
   originalCanvas.width = w; originalCanvas.height = h;
   octx.drawImage(img, 0, 0, w, h);
@@ -368,14 +389,15 @@ function processLoadedImage(img, name) {
   let pw = w, ph = h;
   if (pw > MAX_PREVIEW_RES) { ph = ph * MAX_PREVIEW_RES / pw; pw = MAX_PREVIEW_RES; }
   if (ph > MAX_PREVIEW_RES) { pw = pw * MAX_PREVIEW_RES / ph; ph = MAX_PREVIEW_RES; }
-  pw = Math.round(pw); ph = Math.round(ph);
+  pw = Math.max(1, Math.round(pw));
+  ph = Math.max(1, Math.round(ph));
 
   mainCanvas.width = pw; mainCanvas.height = ph;
   const pctx = mainCanvas.getContext('2d', { willReadFrequently: true });
   pctx.drawImage(img, 0, 0, pw, ph);
   previewImageData = pctx.getImageData(0, 0, pw, ph);
 
-  window._glitchBuffer = null;
+  previewFrame = ctx.createImageData(pw, ph);
   clearFrameCache();
 
   document.getElementById('drop-ph').style.display = 'none';
@@ -426,7 +448,12 @@ function updateChainUI() {
         historyManager.push({ effectChain, accentColor });
       }
       if (!animating) applyChain();
-      if (livePreviewsEnabled) updateLibraryPreviews();
+      if (livePreviewsEnabled && libraryPreviewUpdate === null) {
+        libraryPreviewUpdate = requestAnimationFrame(() => {
+          libraryPreviewUpdate = null;
+          updateLibraryPreviews();
+        });
+      }
       updateURL();
     }
   });
@@ -434,6 +461,7 @@ function updateChainUI() {
 
 function clearFrameCache() {
   frameCache.clear();
+  frameCacheBytes = 0;
 }
 
 function syncAccentUI(color) {
@@ -466,8 +494,7 @@ function setupDropZone() {
 function applyChain(seed) {
   if (!previewImageData) return;
   const w = mainCanvas.width, h = mainCanvas.height;
-  if (!window._glitchBuffer) window._glitchBuffer = ctx.createImageData(w, h);
-  const imgData = window._glitchBuffer;
+  const imgData = previewFrame;
   imgData.data.set(previewImageData.data);
   const rng = seed !== undefined ? mulberry32(seed) : Math.random;
   if (effectChain.length > 0) {
@@ -477,60 +504,45 @@ function applyChain(seed) {
 }
 
 function updateSpeedDisplay() {
-  const fps = parseInt(document.getElementById('anim-speed').value);
+  const fps = Number(speedInput.value);
   document.getElementById('anim-speed-val').textContent = fps;
   const label = fps <= 4 ? '— VERY SLOW' : fps <= 10 ? '— SLOW' : fps <= 20 ? '— MODERATE' : fps <= 35 ? '— FAST' : '— VERY FAST';
   document.getElementById('speed-display').textContent = fps + ' FPS ' + label;
 }
 
+function animationMode() {
+  return document.querySelector('input[name=anim-mode]:checked').value;
+}
+
 function startAnimate() {
   if (!previewImageData) { alert('Upload image!'); return; }
   if (effectChain.length === 0) { alert('Add effects!'); return; }
-  animating = true; animFrameCount = 0; lastRenderTime = 0;
+  animating = true; animFrameCount = -1; lastRenderTime = null;
   document.getElementById('animate-btn').textContent = '■ STOP';
   document.getElementById('animate-btn').classList.add('running');
   
   function loop(ts) {
     if (!animating) return;
-    const fps = parseInt(document.getElementById('anim-speed').value);
-    const interval = 1000 / fps;
-    if (ts - lastRenderTime >= interval) {
-      lastRenderTime = ts;
-      const w = mainCanvas.width, h = mainCanvas.height;
-      const frameIdx = animFrameCount % 120; // Cache limit of 120 frames
-
-      if (frameCache.has(frameIdx)) {
-        ctx.putImageData(frameCache.get(frameIdx), 0, 0);
-      } else {
-        if (!window._glitchBuffer) window._glitchBuffer = ctx.createImageData(w, h);
-        const imgData = window._glitchBuffer;
-        imgData.data.set(previewImageData.data);
-        const mode = document.querySelector('input[name=anim-mode]:checked').value;
-        const rng = mulberry32(animFrameCount * 7919 % 99991);
-        
-        if (mode === 'loop') {
-          effectChain.forEach(item => applyFx(imgData.data, w, h, item.id, item.params, rng, accentColor, animFrameCount));
-        } else if (mode === 'chain') {
-          const stepIdx = animFrameCount % effectChain.length;
-          for (let i = 0; i <= stepIdx; i++) applyFx(imgData.data, w, h, effectChain[i].id, effectChain[i].params, rng, accentColor, animFrameCount);
-        } else { // sweep
-          const t = (animFrameCount % 120) / 120;
-          const sweep = 0.05 + 0.95 * Math.abs(Math.sin(t * Math.PI));
-          effectChain.forEach(item => {
-            const sp = Object.fromEntries(Object.entries(item.params).map(([k, v]) => [k, v * sweep]));
-            applyFx(imgData.data, w, h, item.id, sp, rng, accentColor, animFrameCount);
-          });
-        }
-        ctx.putImageData(imgData, 0, 0);
-        
-        // Cache this frame if we still have room
-        if (frameCache.size < 120) {
-          const cacheData = ctx.createImageData(w, h);
-          cacheData.data.set(imgData.data);
-          frameCache.set(frameIdx, cacheData);
+    const interval = 1000 / Number(speedInput.value);
+    if (lastRenderTime === null) lastRenderTime = ts - interval;
+    const steps = Math.floor((ts - lastRenderTime + 0.01) / interval);
+    if (steps > 0) {
+      lastRenderTime += steps * interval;
+      animFrameCount += steps;
+      const mode = animationMode();
+      const key = animationFrameKey(animFrameCount, mode, effectChain.length);
+      let frame = frameCache.get(key);
+      if (!frame) {
+        frame = previewFrame;
+        renderAnimationFrame(previewImageData, frame, effectChain, accentColor, mode, animFrameCount);
+        const bytes = frame.data.byteLength;
+        if (frameCache.size < 120 && frameCacheBytes + bytes <= MAX_PREVIEW_CACHE_BYTES) {
+          const cachedFrame = new ImageData(frame.data.slice(), frame.width, frame.height);
+          frameCache.set(key, cachedFrame);
+          frameCacheBytes += bytes;
         }
       }
-      animFrameCount++;
+      ctx.putImageData(frame, 0, 0);
     }
     animFrame = requestAnimationFrame(loop);
   }
@@ -538,7 +550,9 @@ function startAnimate() {
 }
 
 function stopAnimate() {
-  animating = false; if (animFrame) cancelAnimationFrame(animFrame);
+  animating = false;
+  if (animFrame !== null) cancelAnimationFrame(animFrame);
+  animFrame = null;
   document.getElementById('animate-btn').textContent = '⟳ ANIMATE';
   document.getElementById('animate-btn').classList.remove('running');
 }
@@ -561,176 +575,55 @@ function downloadStatic() {
 }
 
 async function startAnimExport() {
-  if (!originalImageData || effectChain.length === 0) { alert('Upload and add effects!'); return; }
+  if (exporting) return;
+  if (!originalImageData || !effectChain.length) { alert('Upload and add effects!'); return; }
   if (animating) stopAnimate();
-  const duration = parseInt(document.getElementById('gif-duration').value), fps = parseInt(document.getElementById('anim-speed').value);
-  const format = document.getElementById('gif-format').value, totalFrames = duration * fps;
-  const w = originalCanvas.width, h = originalCanvas.height;
-  const prog = document.getElementById('export-progress');
-  const fill = document.getElementById('prog-fill'), text = document.getElementById('prog-text');
-  prog.style.display = 'block';
 
-  if (format === 'frames') await exportFrames(totalFrames, fps, w, h, fill, text);
-  else if (format === 'mp4') await exportMP4(totalFrames, fps, w, h, fill, text);
-  else if (format === 'webm') await exportWebM(totalFrames, fps, duration, w, h, fill, text);
-  else await exportGIF(totalFrames, fps, w, h, fill, text);
-}
+  const job = {
+    source: originalImageData,
+    chain: structuredClone(effectChain),
+    accent: accentColor,
+    mode: animationMode(),
+    fps: Number(speedInput.value),
+    duration: Number(document.getElementById('gif-duration').value),
+    format: document.getElementById('gif-format').value,
+  };
+  const progress = document.getElementById('export-progress');
+  const fill = document.getElementById('prog-fill');
+  const text = document.getElementById('prog-text');
+  const report = (fraction, message) => {
+    fill.style.width = Math.round(fraction * 100) + '%';
+    text.textContent = message;
+  };
 
-async function exportMP4(totalFrames, fps, w, h, fill, text) {
-  if (!window.VideoEncoder) {
-    text.textContent = 'MP4 EXPORT NOT SUPPORTED BY BROWSER';
-    setTimeout(() => { document.getElementById('export-progress').style.display = 'none'; }, 3000);
-    return;
-  }
+  exporting = true;
+  clearTimeout(exportProgressTimeout);
+  progress.style.display = 'block';
+  report(0, 'PREPARING ANIMATION...');
+  let hideAfter = 3000;
 
-  console.log('Starting MP4 Export:', { totalFrames, fps, w, h });
-  text.textContent = 'INITIALIZING MP4 ENCODER...';
-  
   try {
-    const { Muxer, ArrayBufferTarget } = await import('https://cdn.jsdelivr.net/npm/mp4-muxer@3.0.0/build/mp4-muxer.mjs');
-
-    const finalW = w % 2 === 0 ? w : w - 1;
-    const finalH = h % 2 === 0 ? h : h - 1;
-
-    let muxer = new Muxer({
-      target: new ArrayBufferTarget(),
-      video: {
-        codec: 'avc',
-        width: finalW,
-        height: finalH
-      },
-      fastStart: 'in-memory'
-    });
-
-    let videoEncoder = new VideoEncoder({
-      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-      error: (e) => {
-        console.error('VideoEncoder Error:', e);
-        text.textContent = 'ENCODER ERROR: ' + e.message;
-      }
-    });
-
-    // avc1.4D4028 = Main Profile @ Level 4.0 (supports up to 2048x1024)
-    videoEncoder.configure({
-      codec: 'avc1.4D4028', 
-      width: finalW,
-      height: finalH,
-      bitrate: 8_000_000,
-      framerate: fps
-    });
-
-    for (let f = 0; f < totalFrames; f++) {
-      if (videoEncoder.state === 'closed') break;
-      const c = await renderFrameFull(f, finalW, finalH);
-      // IMPORTANT: Timestamp must be an integer (microseconds)
-      const timestamp = Math.round(f * 1_000_000 / fps);
-      const frame = new VideoFrame(c, { timestamp });
-      
-      try {
-        videoEncoder.encode(frame, { keyFrame: f % 30 === 0 });
-      } catch (e) {
-        console.error('Encode failed:', e);
-        frame.close();
-        break;
-      }
-      frame.close();
-
-      fill.style.width = ((f + 1) / totalFrames * 100).toFixed(0) + '%';
-      text.textContent = `ENCODING MP4: FRAME ${f + 1}/${totalFrames}`;
-      if (f % 5 === 0) await sleep(0); // Periodic yields to the UI
-    }
-
-    console.log('Finalizing MP4 encoding...');
-    text.textContent = 'FINALIZING FILE...';
-    
-    await videoEncoder.flush();
-    videoEncoder.close();
-    muxer.finalize();
-
-    const { buffer } = muxer.target;
-    if (!buffer || buffer.byteLength === 0) throw new Error('Generated MP4 buffer is empty');
-
-    const blob = new Blob([buffer], { type: 'video/mp4' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.download = `glitch-${Date.now()}.mp4`;
-    a.href = url;
-    a.click();
-
-    console.log('MP4 Download triggered successfully.');
-    text.textContent = 'MP4 READY — DOWNLOADING!';
-    setTimeout(() => { URL.revokeObjectURL(url); document.getElementById('export-progress').style.display = 'none'; }, 3000);
-
-  } catch (e) {
-    console.error('MP4 Export Fatal Error:', e);
-    text.textContent = 'FATAL EXPORT ERROR';
-    setTimeout(() => { document.getElementById('export-progress').style.display = 'none'; }, 5000);
+    const { exportAnimation } = await import('./animation-export.js');
+    const { blob, extension, detail } = await exportAnimation(job, report);
+    if (!blob.size) throw new Error('The exported file is empty.');
+    downloadBlob(blob, 'glitch-' + Date.now() + '.' + extension);
+    const label = extension.toUpperCase() + (detail ? ' · ' + detail : '');
+    report(1, label + ' READY — DOWNLOADING!');
+  } catch (error) {
+    console.error('Animation export failed', error);
+    report(0, error.message || 'Animation export failed.');
+    hideAfter = 8000;
+  } finally {
+    exporting = false;
+    exportProgressTimeout = setTimeout(() => { progress.style.display = 'none'; }, hideAfter);
   }
 }
 
-async function renderFrameFull(f, w, h) {
-  const tmpC = document.createElement('canvas'); tmpC.width = w; tmpC.height = h;
-  const tmpX = tmpC.getContext('2d', { willReadFrequently: true });
-  tmpX.putImageData(originalImageData, 0, 0);
-  const imgData = tmpX.getImageData(0, 0, w, h);
-  const rng = mulberry32(f * 7919 % 99991);
-  effectChain.forEach(item => applyFx(imgData.data, w, h, item.id, item.params, rng, accentColor, f));
-  tmpX.putImageData(imgData, 0, 0);
-  return tmpC;
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.download = name;
+  link.href = url;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-
-async function exportFrames(totalFrames, fps, w, h, fill, text) {
-  text.textContent = 'RENDERING FULL RES...';
-  for (let f = 0; f < totalFrames; f++) {
-    const c = await renderFrameFull(f, w, h);
-    const a = document.createElement('a'); a.download = `glitch-frame-${String(f).padStart(4, '0')}.png`; a.href = c.toDataURL('image/png'); a.click();
-    fill.style.width = ((f + 1) / totalFrames * 100).toFixed(0) + '%'; text.textContent = `FRAME ${f + 1} / ${totalFrames}`;
-    await sleep(30);
-  }
-  setTimeout(() => { document.getElementById('export-progress').style.display = 'none'; }, 3000);
-}
-
-async function exportWebM(totalFrames, fps, duration, w, h, fill, text) {
-  const tmpC = document.createElement('canvas'); tmpC.width = w; tmpC.height = h;
-  const tmpX = tmpC.getContext('2d', { willReadFrequently: true });
-  const supported = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
-  const stream = tmpC.captureStream(fps);
-  const rec = new MediaRecorder(stream, { mimeType: supported, videoBitsPerSecond: 12000000 });
-  const chunks = []; rec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-  rec.start(100);
-  for (let f = 0; f < totalFrames; f++) {
-    tmpX.putImageData(originalImageData, 0, 0);
-    const imgData = tmpX.getImageData(0, 0, w, h);
-    const rng = mulberry32(f * 7919 % 99991);
-    effectChain.forEach(item => applyFx(imgData.data, w, h, item.id, item.params, rng, accentColor, f));
-    tmpX.putImageData(imgData, 0, 0);
-    fill.style.width = ((f + 1) / totalFrames * 100).toFixed(0) + '%'; text.textContent = `ENCODING ${f + 1}/${totalFrames}`;
-    await sleep(1000 / fps);
-  }
-  rec.stop(); await new Promise(r => rec.onstop = r);
-  const url = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
-  const a = document.createElement('a'); a.download = `glitch-${Date.now()}.webm`; a.href = url; a.click();
-  setTimeout(() => { URL.revokeObjectURL(url); document.getElementById('export-progress').style.display = 'none'; }, 3000);
-}
-
-async function exportGIF(totalFrames, fps, w, h, fill, text) {
-  try { await loadScript('js/vendor/gif.js'); } catch (e) { return; }
-  const gif = new GIF({ workers: 4, quality: 6, width: w, height: h, workerScript: 'js/vendor/gif.worker.js', repeat: 0 });
-  const delay = Math.round(1000 / fps);
-  for (let f = 0; f < totalFrames; f++) {
-    const c = await renderFrameFull(f, w, h);
-    gif.addFrame(c.getContext('2d'), { copy: true, delay });
-    fill.style.width = (8 + (f + 1) / totalFrames * 50).toFixed(0) + '%'; text.textContent = `FRAME ${f + 1}/${totalFrames}`;
-    await sleep(0);
-  }
-  gif.on('progress', p => { fill.style.width = (58 + p * 42).toFixed(0) + '%'; text.textContent = `ENCODING ${Math.round(p * 100)}%`; });
-  gif.on('finished', blob => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.download = `glitch-${Date.now()}.gif`; a.href = url; a.click();
-    setTimeout(() => { URL.revokeObjectURL(url); document.getElementById('export-progress').style.display = 'none'; }, 3000);
-  });
-  gif.render();
-}
-
-function loadScript(src) { return new Promise((res, rej) => { if (document.querySelector(`script[src="${src}"]`)) return res(); const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); }); }
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }

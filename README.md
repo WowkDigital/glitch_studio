@@ -12,7 +12,7 @@ Advanced client-side glitch art studio for images and animations. Create stunnin
 - **Animation Suite**: Create animated glitches with adjustable FPS and loop modes.
 - **Multi-Format Export**: 
   - Static: PNG, JPEG, WEBP.
-  - Animated: GIF, WebM, or ZIP (individual PNG frames).
+  - Animated: MP4, WebM, GIF, or one ZIP containing the PNG frames.
 - **100% Client-Side**: No image data is ever uploaded to a server. Everything happens in your browser.
 - **Premium Aesthetics**: Dark mode, cyberpunk UI with responsive controls.
 
@@ -22,6 +22,8 @@ Advanced client-side glitch art studio for images and animations. Create stunnin
 3. **Customize**: Adjust parameters for each effect in the chain.
 4. **Animate**: Hit the ⟳ ANIMATE button to see it in motion.
 5. **Export**: Save your creation as an image or animation.
+
+MP4 and WebM export require a browser with WebCodecs and a compatible encoder. The export checks the selected resolution and frame rate, then uses a smaller resolution if required by the encoder. GIF exports above 50 FPS are sampled at 50 FPS to preserve the selected duration in browsers.
 
 ## 🌐 Live Version
 You can access the hosted version here: 
