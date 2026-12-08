@@ -21,7 +21,15 @@ Advanced client-side glitch art studio for images and animations. Create stunnin
 2. **Apply Effects**: Click on effects in the library to add them to your processing chain.
 3. **Customize**: Adjust parameters for each effect in the chain.
 4. **Animate**: Hit the ⟳ ANIMATE button to see it in motion.
-5. **Export**: Save your creation as an image or animation.
+5. **Export**: Choose a resolution, then save an image or animation. The resolution applies to both. The 480p–1440p choices fit the image into the corresponding video dimensions in landscape or portrait orientation, preserve its aspect ratio, and keep smaller sources at their original size.
+
+| Animation preset | Format | Resolution | FPS | Length | File limit |
+| --- | --- | --- | ---: | ---: | ---: |
+| Quick Chat | MP4 | 480p | 15 | 4 s | 5 MB |
+| Chat HD | MP4 | 720p | 24 | 6 s | 9 MB |
+| Chat Full HD | MP4 | 1080p | 30 | 8 s | 18 MB |
+
+The chat presets use H.264 and set the export FPS independently of the preview. You can adjust the resolution, FPS, and length while keeping the preset's file limit. The export shows the finished file size and retries at a lower bitrate if the first encode exceeds the limit.
 
 MP4 and WebM export require a browser with WebCodecs and a compatible encoder. The export checks the selected resolution and frame rate, then uses a smaller resolution if required by the encoder. GIF exports above 50 FPS are sampled at 50 FPS to preserve the selected duration in browsers.
 

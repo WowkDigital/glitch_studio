@@ -145,9 +145,18 @@
       <details class="export-section" open>
         <summary><div class="stitle">// EXPORT & STYLING <span class="toggle-icon">＋</span></div></summary>
         <div class="export-content">
+          <div class="param-row">
+            <label class="param-label" for="export-resolution">RESOLUTION</label>
+            <select id="export-resolution"><option value="original">Original</option></select>
+            <output class="param-val" id="export-dimensions" for="export-resolution"></output>
+          </div>
           <!-- ANIMATION EXPORT -->
           <div>
             <div class="stitle" style="border:none;margin-bottom:5px;font-size:10px;color:var(--dim)">// ANIMATION</div>
+            <div class="param-row">
+              <label class="param-label" for="export-preset">PRESET</label>
+              <select id="export-preset"><option value="">Manual</option></select>
+            </div>
             <div class="param-row">
               <span class="param-label">DURATION</span>
               <input type="range" id="gif-duration" min="1" max="10" value="10" step="1" oninput="document.getElementById('gif-dur-val').textContent=this.value+'s'">
@@ -160,6 +169,19 @@
                 <option value="mp4" selected>MP4 (video)</option>
                 <option value="webm">WebM (video)</option>
                 <option value="frames">PNG frames (ZIP)</option>
+              </select>
+            </div>
+            <div class="param-row">
+              <label class="param-label" for="export-fps">EXPORT FPS</label>
+              <select id="export-fps">
+                <option value="">Match preview</option>
+                <option value="12">12 FPS</option>
+                <option value="15">15 FPS</option>
+                <option value="24">24 FPS</option>
+                <option value="25">25 FPS</option>
+                <option value="30">30 FPS</option>
+                <option value="50">50 FPS</option>
+                <option value="60">60 FPS</option>
               </select>
             </div>
           </div>

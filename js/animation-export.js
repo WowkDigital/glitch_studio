@@ -1,4 +1,6 @@
 import { renderAnimationFrame } from './animation.js';
+import { createExportCanvas, resizeExportSource } from './export-image.js';
+import { chatBitrate, fitExportSize, formatFileSize } from './export-settings.js';
 
 const MAX_GIF_FPS = 50;
 const GIF_WORKER_BUFFER_BUDGET = 32 * 1024 * 1024;
@@ -7,14 +9,17 @@ const MAX_ZIP_SIZE = 0xffffffff;
 export async function exportAnimation(job, report) {
   const { format, duration, fps } = job;
   const total = duration * fps;
+  const size = fitExportSize(job.source, job.resolution);
+  const source = resizeExportSource(job.source, size);
+  const resizedJob = { ...job, source };
   switch (format) {
     case 'mp4':
     case 'webm':
-      return exportVideo(job, total, report);
+      return exportVideo(resizedJob, total, report);
     case 'frames':
-      return exportZip(job, total, report);
+      return exportZip(resizedJob, total, report);
     case 'gif':
-      return exportGif(job, report);
+      return exportGif(resizedJob, report);
     default:
       throw new Error('Unsupported animation format.');
   }
@@ -24,28 +29,17 @@ function render(job, index, image) {
   renderAnimationFrame(job.source, image, job.chain, job.accent, job.mode, index);
 }
 
-function createCanvas(width, height) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  return canvas;
-}
-
 function canvasRenderer(job, width = job.source.width, height = job.source.height) {
   const { source } = job;
-  const canvas = createCanvas(width, height);
+  const canvas = createExportCanvas(width, height);
   const context = canvas.getContext('2d');
   let base = source;
 
   if (width < source.width || height < source.height) {
-    const original = createCanvas(source.width, source.height);
-    original.getContext('2d').putImageData(source, 0, 0);
     const scale = Math.min(width / source.width, height / source.height);
     const scaledWidth = Math.max(1, Math.round(source.width * scale));
     const scaledHeight = Math.max(1, Math.round(source.height * scale));
-    context.drawImage(original, 0, 0, scaledWidth, scaledHeight);
-    base = context.getImageData(0, 0, scaledWidth, scaledHeight);
-    canvas.width = width;
+    base = resizeExportSource(source, { width: scaledWidth, height: scaledHeight });
   }
 
   const frame = context.createImageData(base.width, base.height);
@@ -60,7 +54,7 @@ function canvasRenderer(job, width = job.source.width, height = job.source.heigh
 }
 
 async function exportVideo(job, total, report) {
-  const { source, fps, format } = job;
+  const { source, fps, format, preset, duration } = job;
   const mp4 = format === 'mp4';
   const label = format.toUpperCase();
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
@@ -69,7 +63,7 @@ async function exportVideo(job, total, report) {
 
   const { BufferTarget, CanvasSource, Mp4OutputFormat, Output, WebMOutputFormat, canEncodeVideo } =
     await import('./vendor/mediabunny.mjs');
-  const bitrate = mp4 ? 8_000_000 : 12_000_000;
+  const bitrate = preset ? chatBitrate(preset, duration) : mp4 ? 8_000_000 : 12_000_000;
   const codecs = mp4 ? ['avc'] : ['vp9', 'vp8'];
   const longest = Math.max(source.width, source.height);
   const limits = [longest, ...[2560, 1920, 1280, 640].filter(limit => limit < longest)];
@@ -93,38 +87,57 @@ async function exportVideo(job, total, report) {
 
   const { width, height, codec } = config;
   const { canvas, draw } = canvasRenderer(job, width, height);
-  const target = new BufferTarget();
-  const output = new Output({ target, format: mp4 ? new Mp4OutputFormat() : new WebMOutputFormat() });
-  let encodedFrames = 0;
-  const video = new CanvasSource(canvas, {
-    codec,
-    bitrate,
-    latencyMode: 'quality',
-    onEncodedPacket: () => { encodedFrames++; },
-  });
-  output.addVideoTrack(video, { frameRate: fps });
   const size = `${width}×${height}`;
 
-  try {
-    await output.start();
-    for (let index = 0; index < total; index++) {
-      draw(index);
-      await video.add(index / fps, 1 / fps);
-      report((index + 1) / total * 0.95, `ENCODING ${label} · ${size} · ${index + 1}/${total}`);
-      if (index % 4 === 0) await yieldToPage();
+  let buffer = await encode(bitrate);
+  if (preset && buffer.byteLength > preset.limitMb * 1_000_000) {
+    const limitBytes = preset.limitMb * 1_000_000;
+    const retryBitrate = Math.max(1, Math.floor(bitrate * limitBytes / buffer.byteLength * 0.85));
+    report(0, `COMPRESSING TO FIT ${preset.limitMb} MB...`);
+    await yieldToPage();
+    buffer = await encode(retryBitrate);
+    if (buffer.byteLength > limitBytes) {
+      throw new Error(`The video is ${formatFileSize(buffer.byteLength)}. Choose a lower resolution or shorten it to fit ${preset.limitMb} MB.`);
     }
-    await output.finalize();
-    if (encodedFrames !== total || !target.buffer?.byteLength) {
-      throw new Error(`${label} encoder produced ${encodedFrames} of ${total} frames.`);
-    }
-  } catch (error) {
-    if (output.state !== 'finalized') {
-      await output.cancel().catch(cleanupError => console.warn('Video export cleanup failed', cleanupError));
-    }
-    throw error;
   }
 
-  return { blob: new Blob([target.buffer], { type: `video/${format}` }), extension: format, detail: size };
+  return { blob: new Blob([buffer], { type: `video/${format}` }), extension: format, detail: size };
+
+  async function encode(passBitrate) {
+    const target = new BufferTarget();
+    const output = new Output({
+      target,
+      format: mp4 ? new Mp4OutputFormat({ fastStart: 'in-memory' }) : new WebMOutputFormat(),
+    });
+    let encodedFrames = 0;
+    const video = new CanvasSource(canvas, {
+      codec,
+      bitrate: passBitrate,
+      latencyMode: 'quality',
+      onEncodedPacket: () => { encodedFrames++; },
+    });
+    output.addVideoTrack(video, { frameRate: fps });
+
+    try {
+      await output.start();
+      for (let index = 0; index < total; index++) {
+        draw(index);
+        await video.add(index / fps, 1 / fps);
+        report((index + 1) / total * 0.95, `ENCODING ${label} · ${size} · ${index + 1}/${total}`);
+        if (index % 4 === 0) await yieldToPage();
+      }
+      await output.finalize();
+      if (encodedFrames !== total || !target.buffer?.byteLength) {
+        throw new Error(`${label} encoder produced ${encodedFrames} of ${total} frames.`);
+      }
+      return target.buffer;
+    } catch (error) {
+      if (output.state !== 'finalized') {
+        await output.cancel().catch(cleanupError => console.warn('Video export cleanup failed', cleanupError));
+      }
+      throw error;
+    }
+  }
 }
 
 async function exportZip(job, total, report) {
@@ -156,7 +169,11 @@ async function exportZip(job, total, report) {
     }
     zip.end();
     if (failed) throw failed;
-    return { blob: new Blob(chunks, { type: 'application/zip' }), extension: 'zip' };
+    return {
+      blob: new Blob(chunks, { type: 'application/zip' }),
+      extension: 'zip',
+      detail: `${canvas.width}×${canvas.height}`,
+    };
   } catch (error) {
     zip.terminate();
     throw error;
@@ -196,7 +213,7 @@ async function exportGif(job, report) {
     return {
       blob: new Blob(frames.flat(), { type: 'image/gif' }),
       extension: 'gif',
-      detail: gifFps !== fps ? `${gifFps} FPS` : undefined,
+      detail: `${width}×${height}` + (gifFps !== fps ? ` · ${gifFps} FPS` : ''),
     };
   } finally {
     workers.forEach(worker => worker.terminate());

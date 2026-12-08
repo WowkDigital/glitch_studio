@@ -3,6 +3,8 @@ import { applyFx, mulberry32 } from './effects.js';
 import { renderChain, renderParams } from './ui.js';
 import { TransactionManager } from './history.js';
 import { animationFrameKey, renderAnimationFrame } from './animation.js';
+import { createExportCanvas, resizeExportSource } from './export-image.js';
+import { CHAT_PRESETS, EXPORT_RESOLUTIONS, fitExportSize, formatFileSize } from './export-settings.js';
 
 // Configuration
 const MAX_PREVIEW_RES = 800;
@@ -34,6 +36,11 @@ const ctx = mainCanvas.getContext('2d', { willReadFrequently: true });
 const chainListContainer = document.getElementById('chain-list');
 const paramsContainer = document.getElementById('params-container');
 const speedInput = document.getElementById('anim-speed');
+const exportResolution = document.getElementById('export-resolution');
+const exportPreset = document.getElementById('export-preset');
+const exportFormat = document.getElementById('gif-format');
+const exportFps = document.getElementById('export-fps');
+const exportDuration = document.getElementById('gif-duration');
 
 // Initialization
 export function init() {
@@ -54,6 +61,7 @@ export function init() {
   updateChainUI();
   updateSpeedDisplay();
   setupEventListeners();
+  setupExportControls();
   setupDropZone();
   loadDefaultImage();
   toggleLivePreviews(true);
@@ -189,6 +197,7 @@ function setupEventListeners() {
   window.clearImage = () => {
     stopAnimate();
     originalImageData = null;
+    updateExportDimensions();
     previewImageData = null;
     previewFrame = null;
     originalCanvas.width = 0;
@@ -384,6 +393,7 @@ function processLoadedImage(img, name) {
   originalCanvas.width = w; originalCanvas.height = h;
   octx.drawImage(img, 0, 0, w, h);
   originalImageData = octx.getImageData(0, 0, w, h);
+  updateExportDimensions();
 
   // Preview scaling
   let pw = w, ph = h;
@@ -557,21 +567,56 @@ function stopAnimate() {
   document.getElementById('animate-btn').classList.remove('running');
 }
 
-function downloadStatic() {
+function setupExportControls() {
+  for (const resolution of EXPORT_RESOLUTIONS.keys()) {
+    exportResolution.add(new Option(resolution, resolution));
+  }
+  for (const [key, { label, limitMb }] of CHAT_PRESETS) {
+    exportPreset.add(new Option(`${label} · max ${limitMb} MB`, key));
+  }
+
+  exportPreset.addEventListener('change', () => {
+    const preset = CHAT_PRESETS.get(exportPreset.value);
+    if (!preset) return;
+    exportFormat.value = 'mp4';
+    exportResolution.value = preset.resolution;
+    exportFps.value = preset.fps;
+    exportDuration.value = preset.duration;
+    document.getElementById('gif-dur-val').textContent = preset.duration + 's';
+    updateExportDimensions();
+  });
+  exportFormat.addEventListener('change', () => {
+    if (exportFormat.value !== 'mp4') exportPreset.value = '';
+  });
+  exportResolution.addEventListener('change', updateExportDimensions);
+}
+
+function updateExportDimensions() {
+  const output = document.getElementById('export-dimensions');
+  if (!originalImageData) {
+    output.value = '';
+    return;
+  }
+  const { width, height } = fitExportSize(originalImageData, exportResolution.value);
+  output.value = `${width}×${height}`;
+}
+
+async function downloadStatic() {
+  if (!originalImageData) { alert('Upload image!'); return; }
   const fmt = document.getElementById('export-format').value;
   const q = parseInt(document.getElementById('export-quality').value) / 100;
-  const w = originalCanvas.width, h = originalCanvas.height;
-  
-  // Render full resolution for export
-  const tempCanvas = document.createElement('canvas'); tempCanvas.width = w; tempCanvas.height = h;
-  const tx = tempCanvas.getContext('2d', { willReadFrequently: true });
-  tx.putImageData(originalImageData, 0, 0);
-  const imgData = tx.getImageData(0, 0, w, h);
-  effectChain.forEach(item => applyFx(imgData.data, w, h, item.id, item.params, Math.random, accentColor, 0));
-  tx.putImageData(imgData, 0, 0);
-  
-  const mime = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp' }[fmt] || 'image/png';
-  const a = document.createElement('a'); a.download = `glitch-${Date.now()}.${fmt}`; a.href = tempCanvas.toDataURL(mime, q); a.click();
+  const size = fitExportSize(originalImageData, exportResolution.value);
+  const base = resizeExportSource(originalImageData, size);
+  const { width, height } = base;
+  const canvas = createExportCanvas(width, height);
+  const context = canvas.getContext('2d');
+  const image = new ImageData(base.data.slice(), width, height);
+  effectChain.forEach(item => applyFx(image.data, width, height, item.id, item.params, Math.random, accentColor, 0));
+  context.putImageData(image, 0, 0);
+
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, `image/${fmt}`, q));
+  if (!blob) { alert('Could not export image.'); return; }
+  downloadBlob(blob, `glitch-${Date.now()}.${blob.type.split('/')[1]}`);
 }
 
 async function startAnimExport() {
@@ -584,9 +629,11 @@ async function startAnimExport() {
     chain: structuredClone(effectChain),
     accent: accentColor,
     mode: animationMode(),
-    fps: Number(speedInput.value),
-    duration: Number(document.getElementById('gif-duration').value),
-    format: document.getElementById('gif-format').value,
+    fps: Number(exportFps.value || speedInput.value),
+    duration: Number(exportDuration.value),
+    format: exportFormat.value,
+    resolution: exportResolution.value,
+    preset: exportFormat.value === 'mp4' ? CHAT_PRESETS.get(exportPreset.value) : undefined,
   };
   const progress = document.getElementById('export-progress');
   const fill = document.getElementById('prog-fill');
@@ -608,7 +655,7 @@ async function startAnimExport() {
     if (!blob.size) throw new Error('The exported file is empty.');
     downloadBlob(blob, 'glitch-' + Date.now() + '.' + extension);
     const label = extension.toUpperCase() + (detail ? ' · ' + detail : '');
-    report(1, label + ' READY — DOWNLOADING!');
+    report(1, label + ' · ' + formatFileSize(blob.size) + ' READY — DOWNLOADING!');
   } catch (error) {
     console.error('Animation export failed', error);
     report(0, error.message || 'Animation export failed.');
